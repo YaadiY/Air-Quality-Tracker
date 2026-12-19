@@ -1,4 +1,4 @@
-# 🌍 End-to-End Cloud Data Platform (OpenAQ Telemetry)
+# Air Quality Tracker
 
 [![GCP](https://img.shields.io/badge/Google_Cloud-4285F4?style=flat&logo=google-cloud&logoColor=white)](https://cloud.google.com/)
 [![Terraform](https://img.shields.io/badge/Terraform-844FBA?style=flat&logo=terraform&logoColor=white)](https://www.terraform.io/)
@@ -8,7 +8,7 @@
 [![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white)](https://www.docker.com/)
 [![Python](https://img.shields.io/badge/Python_3.12-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 
-An enterprise-grade, autonomous cloud-native ELT telemetry platform designed to ingest, model, validate, orchestrate, and visualize **10 years of air quality telemetry (287,600+ records)** across **173 active monitoring stations** and **130 local neighborhoods** in 6 major Indian metropolitan hubs: **Delhi, Mumbai, Pune, Bengaluru, Hyderabad, and Solapur**.
+A GCP ELT pipeline that pulls, models, and visualizes **10 years of air quality readings (287,600+ records)** across **173 active stations** and **130 local areas** in 6 Indian cities: **Delhi, Mumbai, Pune, Bengaluru, Hyderabad, and Solapur**.
 
 ---
 
@@ -29,27 +29,35 @@ flowchart TD
     end
 
     subgraph GoogleCloudPlatform ["Google Cloud Platform (GCP Lakehouse)"]
-        GCS[("Google Cloud Storage (Bronze Lake)\ngs://<bucket-name>/bronze/*.parquet\n(Uniform Bucket Access, 30-Day Nearline Tiering)")]
+        GCS[("Google Cloud Storage (Bronze Lake)\ngs://<bucket-name>/bronze/*.parquet\n(Public Access Enforced, 30-Day Nearline Tiering)")]
+        PubSub["Pub/Sub Event Bus\n• GCS OBJECT_FINALIZE -> openaq-bronze-events\n• Subscription + DLQ (5 retries)"]
         BQ_Ext[("BigQuery: Silver Staging\nopenaq_raw.ext_air_quality (Wildcard *.parquet)")]
         dbt_stg["dbt Staging View: stg_openaq__air_quality\n(Parquet Epoch Decoding + Window Deduplication)"]
         dbt_marts["dbt Gold Marts (Star Schema - openaq_marts_marts)\n• dim_stations (173 Stations, SCD Canonical Deduplication)\n• dim_pollutants (PM2.5, PM10 with WHO Limits)\n• fct_air_quality_measurements (287.6k Rows, Partitioned & Clustered)"]
+        BQML["BigQuery ML (ARIMA_PLUS)\n• 7-Day City PM2.5 Forecast\n• Sensor Spike Anomaly Detection (95%)"]
+        AuthView["Governance & Security\n• Least-Privilege SAs + Data Catalog Policy Tags\n• Authorized View: openaq_analytics.v_city_air_quality_public"]
         
         Backfill -->|Snappy Parquet| GCS
         Incremental -->|Snappy Parquet| GCS
+        GCS -->|OBJECT_FINALIZE| PubSub
         GCS -->|Federated Wildcard URI: gs://.../*.parquet| BQ_Ext
         BQ_Ext --> dbt_stg
         dbt_stg --> dbt_marts
+        dbt_marts --> BQML
+        dbt_marts --> AuthView
     end
 
     subgraph OrchestrationLayer ["Orchestration & Quality Gates"]
-        Kestra["Kestra Standalone (Docker)\n• Visual DAG & Gantt UI (localhost:8080)\n• Daily Cron Schedule: 0 2 * * * (02:00 UTC)\n• Task 1: Ingest Telemetry (48h Window)\n• Task 2: dbt Run (Incremental Merge)\n• Task 3: 11 Automated Data Tests (Gate)"]
+        Kestra["Kestra Standalone (Docker)\n• Daily Cron (02:00 UTC) + Webhook Event Flow\n• Pub/Sub Consumer: ingestion/pubsub_trigger.py\n• Task 1: Ingest Telemetry (48h Window)\n• Task 2: dbt Run (Incremental Merge)\n• Task 3: 11 Automated Data Tests (Gate)"]
         Kestra --> DualIngestion
+        PubSub -->|Pull / Webhook| Kestra
         Kestra --> dbt_marts
     end
 
     subgraph BusinessIntelligence ["BI & Executive Analytics"]
-        Looker["Looker Studio Executive Dashboard\n• 10-Year YoY Seasonal Trendlines (2016–2026)\n• CPCB Health Safety Limit Reference Lines (60 & 100 µg/m³)\n• Micro-Neighborhood Ranking (Anand Vihar, Rohini, etc.)\n• India Geospatial Station Density Heatmap"]
-        dbt_marts -->|Direct BigQuery Connector| Looker
+        Looker["Looker Studio Executive Dashboard\n• 10-Year YoY Seasonal Trendlines (2016–2026)\n• 7-Day ARIMA_PLUS Actual vs Forecast\n• CPCB Health Safety Limit Reference Lines (60 & 100 µg/m³)\n• India Geospatial Station Density Heatmap"]
+        AuthView -->|Authorized View Connector| Looker
+        BQML -->|Forecast & Anomalies| Looker
     end
 ```
 
@@ -59,8 +67,10 @@ flowchart TD
 
 | Layer | Technology | Engineering Rationale |
 | :--- | :--- | :--- |
-| **Infrastructure as Code** | **Terraform** | Declarative cloud provisioning for multi-region GCS buckets and BigQuery datasets. Uniform Bucket-Level Access and 30-day Nearline lifecycle cost automation. |
-| **Security & Auth** | **Application Default Credentials (ADC)** | Complying with GCP's `iam.disableServiceAccountKeyCreation` policy to eliminate static JSON private keys on developer machines; embedded in Docker runtime for seamless BigQuery auth. |
+| **Infrastructure as Code** | **Terraform** | Declarative provisioning for GCS, BigQuery datasets, Pub/Sub event notifications, least-privilege Service Accounts, Data Catalog Policy Tags, Authorized Views, and optional Cloud KMS CMEK (`enable_cmek`). |
+| **Security & Governance** | **IAM, Policy Tags & Authorized Views** | Scoped Service Accounts (`openaq-ingestor`, `openaq-dbt-runner`, `openaq-pubsub-worker`), `FINE_GRAINED_ACCESS_CONTROL` Policy Tags, `public_access_prevention = "enforced"`, and `openaq_analytics.v_city_air_quality_public` Authorized View. |
+| **Event-Driven Triggering** | **Cloud Pub/Sub** | GCS `OBJECT_FINALIZE` notifications on `bronze/` publish to `openaq-bronze-events` (with DLQ), triggering downstream dbt runs via `ingestion/pubsub_trigger.py` or Kestra Webhook (`openaq_event_driven_dbt.yml`). |
+| **Data Warehouse & ML** | **Google BigQuery + BQML** | Daily partitioning (`measurement_date`), clustering (`city, local_area, pollutant`), and `ARIMA_PLUS` 7-day PM2.5 forecasting + `ML.DETECT_ANOMALIES` spike detection (`sql/bqml_pm25_forecast_and_anomalies.sql`). |
 | **Data Lake (Bronze)** | **Google Cloud Storage (GCS)** | Immutable raw archive; batch loading from GCS to BigQuery is **\$0.00 free** vs \$0.05/GB BigQuery streaming. |
 | **Dual Ingestion Pattern** | **Python 3.12 (`uv`)** | Solves API rate limits by pairing pre-aggregated `/days` backfill (264k+ rows in 45s) with a **48-hour trailing sliding window** to guarantee zero data loss from delayed IoT buffer dumps. |
 | **Orchestration** | **Kestra (Slim Edition)** | Modern declarative DAGs-as-Code (`flows/openaq_daily_telemetry.yml`) with real-time UI (`localhost:8080`), automatic retries, and daily cron scheduling (`0 2 * * *`). |
@@ -167,11 +177,23 @@ python ingestion/backfill_historical.py
 # Pulls 264k+ daily measurements (2016-2026) across 173 stations and uploads to GCS
 ```
 
-### 5. Launch Autonomous Orchestration (Kestra in Docker)
+### 5. Launch Orchestration & BigQuery ML
 ```bash
+# Option A: Kestra (Daily 02:00 UTC schedule + Webhook event flow)
 docker compose up -d kestra
 # Access Kestra Web UI at http://localhost:8080
-# The flow runs daily at 02:00 UTC, or click 'Execute' on-demand
+
+# Option B: Event-driven Pub/Sub listener for GCS OBJECT_FINALIZE -> dbt
+python ingestion/pubsub_trigger.py
+
+# Train BigQuery ML ARIMA_PLUS forecast & anomaly views
+bq query --use_legacy_sql=false < sql/bqml_pm25_forecast_and_anomalies.sql
+
+# Run DataOps failure triage agent (also wired into Kestra error handlers)
+python agents/triage_agent.py --local-only
+
+# Query Star Schema via Guarded Text-to-SQL CLI
+python analytics/text_to_sql.py "Which cities breached CPCB PM2.5 limits in the last 7 days?" --sql-only
 ```
 
 ---
